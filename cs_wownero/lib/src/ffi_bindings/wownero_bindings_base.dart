@@ -21,12 +21,8 @@ String get _libName {
   }
 }
 
-FfiWowneroC? _cachedBindings;
-FfiWowneroC get bindings => _cachedBindings ??= FfiWowneroC(
-      DynamicLibrary.open(
-        _libName,
-      ),
-    );
+final nativeLibrary = DynamicLibrary.open(_libName);
+final bindings = FfiWowneroC(nativeLibrary);
 
 final defaultSeparatorStr = ";";
 final defaultSeparator = defaultSeparatorStr.toNativeUtf8().cast<Char>();

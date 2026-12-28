@@ -689,8 +689,10 @@ Set<int> getTransactionSubaddressIndexes(Pointer<Void> txInfoPointer) {
     txInfoPointer,
     defaultSeparator,
   ).cast<Utf8>();
+  // The wrapper uses a string literal for an empty set.
+  if (stringPointer.cast<Uint8>().value == 0) return {};
   final indexesString = convertAndFree(stringPointer);
-  final indexes = indexesString.split(", ").map(int.parse);
+  final indexes = indexesString.split(RegExp(r"[,;]\s*")).map(int.parse);
   return indexes.toSet();
 }
 
@@ -822,3 +824,102 @@ Pointer<Void> create14WordSeed({
     calloc.free(languagePointer);
   }
 }
+
+int accountCount(Pointer<Void> wallet) =>
+    bindings.WOWNERO_Wallet_numSubaddressAccounts(wallet);
+
+int addressCount(Pointer<Void> wallet, int account) =>
+    bindings.WOWNERO_Wallet_numSubaddresses(wallet, account);
+
+String addressLabel(Pointer<Void> wallet, int account, int index) =>
+    convertAndFree(
+      bindings.WOWNERO_Wallet_getSubaddressLabel(wallet, account, index)
+          .cast<Utf8>(),
+    );
+
+void _withLabel(String label, void Function(Pointer<Char>) action) {
+  if (label.contains('\x00')) {
+    throw ArgumentError('Labels cannot contain null bytes');
+  }
+  final data = label.toNativeUtf8();
+  try {
+    action(data.cast<Char>());
+  } finally {
+    calloc.free(data);
+  }
+}
+
+void addAccount(Pointer<Void> wallet, String label) => _withLabel(
+      label,
+      (p) => bindings.WOWNERO_Wallet_addSubaddressAccount(wallet, p),
+    );
+
+void addSubaddress(Pointer<Void> wallet, int account, String label) =>
+    _withLabel(
+      label,
+      (p) => bindings.WOWNERO_Wallet_addSubaddress(wallet, account, p),
+    );
+
+void setAddressLabel(
+  Pointer<Void> wallet,
+  int account,
+  int index,
+  String label,
+) =>
+    _withLabel(
+      label,
+      (p) =>
+          bindings.WOWNERO_Wallet_setSubaddressLabel(wallet, account, index, p),
+    );
+
+int coinAccount(Pointer<Void> info) =>
+    bindings.WOWNERO_CoinsInfo_subaddrAccount(info);
+
+int coinAddressIndex(Pointer<Void> info) =>
+    bindings.WOWNERO_CoinsInfo_subaddrIndex(info);
+
+bool isPoolPending(Pointer<Void> info) =>
+    bindings.WOWNERO_TransactionInfo_isPending(info);
+
+bool isFailed(Pointer<Void> info) =>
+    bindings.WOWNERO_TransactionInfo_isFailed(info);
+
+List<Map<String, String>> transactionTransfers(Pointer<Void> info) =>
+    List.generate(
+      bindings.WOWNERO_TransactionInfo_transfers_count(info),
+      (index) => {
+        'address': convertAndFree(
+          bindings.WOWNERO_TransactionInfo_transfers_address(info, index)
+              .cast<Utf8>(),
+        ),
+        'amount': bindings.WOWNERO_TransactionInfo_transfers_amount(info, index)
+            .toString(),
+      },
+      growable: false,
+    );
+
+int pendingCount(Pointer<Void> pending) =>
+    bindings.WOWNERO_PendingTransaction_txCount(pending);
+
+List<int> pendingAccounts(Pointer<Void> pending) {
+  // The pinned vector helper does not terminate an empty vector.
+  if (pendingCount(pending) == 0) return const [];
+  final raw = convertAndFree(
+    bindings.WOWNERO_PendingTransaction_subaddrAccount(
+      pending,
+      defaultSeparator,
+    ).cast<Utf8>(),
+  );
+  return raw.split(defaultSeparatorStr).map(int.parse).toList(growable: false);
+}
+
+// The published libraries do not expose wallet2's destructor. Keep this
+// lookup optional until all platforms ship it. WOWNERO_free only frees buffers.
+const _disposeSymbol = 'WOWNERO_Wallet_disposeTransaction';
+final _dispose = nativeLibrary.providesSymbol(_disposeSymbol)
+    ? nativeLibrary.lookupFunction<Void Function(Pointer<Void>, Pointer<Void>),
+        void Function(Pointer<Void>, Pointer<Void>)>(_disposeSymbol)
+    : null;
+
+void disposeTransaction(Pointer<Void> wallet, Pointer<Void> pending) =>
+    _dispose?.call(wallet, pending);
