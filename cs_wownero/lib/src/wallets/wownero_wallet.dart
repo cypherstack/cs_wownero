@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi';
 import 'dart:isolate';
 
@@ -5,6 +6,8 @@ import 'package:meta/meta.dart';
 
 import '../../cs_wownero.dart';
 import '../deprecated/get_height_by_date.dart';
+import '../isolated/account_history.dart';
+import '../isolated/input_selection.dart';
 import '../ffi_bindings/wownero_wallet_bindings.dart' as wow_ffi;
 import '../ffi_bindings/wownero_wallet_manager_bindings.dart' as wow_wm_ffi;
 
@@ -29,6 +32,54 @@ class WowneroWallet extends Wallet {
     })(),
   );
 
+  // All asynchronous native operations on one wallet share a queue. A
+  // failed operation must not poison the next one or prevent closing.
+  Future<void> _tail = Future.value();
+  Future<T> _run<T>(FutureOr<T> Function() action) {
+    if (isClosing || isClosed()) {
+      return Future.error(StateError('Wallet is closed'));
+    }
+    final next = _tail.then((_) => action());
+    _tail = next.then<void>((_) {}, onError: (Object _) {});
+    return next;
+  }
+
+  final _poll = AccountPoll();
+  final _drafts = Set<PendingTransaction>.identity();
+  bool _syncing = false;
+  bool _refreshMayBeRunning = false;
+  bool _paused = false;
+
+  /// pauseRefresh prevents a new scan but doesn't wait for the current one.
+  /// The pinned store implementation takes LOCK_REFRESH, so wait on it before
+  /// mutating wallet2's address table, output selection or daemon connection.
+  Future<T> _exclusive<T>(
+    FutureOr<T> Function() operation, {
+    bool payment = false,
+  }) =>
+      _run(() async {
+        final wallet = _getWalletPointer();
+        _paused = true;
+        try {
+          if (_refreshMayBeRunning) {
+            wow_ffi.pauseWalletRefresh(wallet);
+            await _store();
+            _refreshMayBeRunning = false;
+          }
+          return await operation();
+        } finally {
+          _paused = false;
+          if (_syncing && !isClosing) {
+            _refreshMayBeRunning = true;
+            wow_ffi.startWalletRefresh(wallet);
+          } else if (payment) {
+            // wallet2 may restart refresh inside payment creation or commit.
+            wow_ffi.pauseWalletRefresh(wallet);
+            _refreshMayBeRunning = true;
+          }
+        }
+      });
+
   // instance pointers
   Pointer<Void>? _coinsPointer;
   Pointer<Void>? _transactionHistoryPointer;
@@ -46,7 +97,17 @@ class WowneroWallet extends Wallet {
   //  ==== private helpers =====================================================
 
   Transaction _transactionFrom(Pointer<Void> infoPointer) {
+    final transfers = wow_ffi.transactionTransfers(infoPointer);
     return Transaction(
+      isPoolPending: wow_ffi.isPoolPending(infoPointer),
+      isFailed: wow_ffi.isFailed(infoPointer),
+      transfers: [
+        for (final entry in transfers)
+          Recipient(
+            address: entry['address']!,
+            amount: BigInt.parse(entry['amount']!),
+          ),
+      ],
       displayLabel: wow_ffi.getTransactionInfoLabel(infoPointer),
       description: wow_ffi.getTransactionInfoDescription(infoPointer),
       fee: BigInt.from(wow_ffi.getTransactionInfoFee(infoPointer)),
@@ -570,7 +631,9 @@ class WowneroWallet extends Wallet {
 
   @override
   @protected
-  Future<void> refreshOutputs() async {
+  Future<void> refreshOutputs() => _run(_refreshOutputs);
+
+  Future<void> _refreshOutputs() async {
     _coinsPointer = wow_ffi.getCoinsPointer(_getWalletPointer());
     final pointerAddress = _coinsPointer!.address;
     await Isolate.run(() {
@@ -584,7 +647,9 @@ class WowneroWallet extends Wallet {
 
   @override
   @protected
-  Future<void> refreshTransactions() async {
+  Future<void> refreshTransactions() => _run(_refreshTransactions);
+
+  Future<void> _refreshTransactions() async {
     _transactionHistoryPointer = wow_ffi.getTransactionHistoryPointer(
       _getWalletPointer(),
     );
@@ -627,13 +692,32 @@ class WowneroWallet extends Wallet {
     bool useSSL = false,
     bool isLightWallet = false,
     String? socksProxyAddress,
+  }) =>
+      _exclusive(
+        () => _connect(
+          daemonAddress: daemonAddress,
+          trusted: trusted,
+          daemonUsername: daemonUsername,
+          daemonPassword: daemonPassword,
+          useSSL: useSSL,
+          isLightWallet: isLightWallet,
+          socksProxyAddress: socksProxyAddress,
+        ),
+      );
+
+  Future<void> _connect({
+    required String daemonAddress,
+    required bool trusted,
+    String? daemonUsername,
+    String? daemonPassword,
+    bool useSSL = false,
+    bool isLightWallet = false,
+    String? socksProxyAddress,
   }) async {
-    Logging.log?.i("init (initConnection()) node address: $daemonAddress");
+    _clearDrafts();
     final pointerAddress = _getWalletPointer().address;
 
-    // TODO: do something with return value?
-    // return value matters? If so, whats the point of checking status below?
-    final _ = await Isolate.run(() {
+    final initialized = await Isolate.run(() {
       return wow_ffi.initWallet(
         Pointer.fromAddress(pointerAddress),
         daemonAddress: daemonAddress,
@@ -647,6 +731,9 @@ class WowneroWallet extends Wallet {
 
     wow_ffi.checkWalletStatus(_getWalletPointer());
 
+    if (!initialized) {
+      throw StateError('Failed to initialize daemon connection');
+    }
     wow_ffi.setTrustedDaemon(
       _getWalletPointer(),
       arg: trusted,
@@ -681,7 +768,9 @@ class WowneroWallet extends Wallet {
   // }
 
   @override
-  Future<bool> isConnectedToDaemon() async {
+  Future<bool> isConnectedToDaemon() => _run(_isConnectedToDaemon);
+
+  Future<bool> _isConnectedToDaemon() async {
     final address = _getWalletPointer().address;
     final result = await Isolate.run(() {
       return wow_ffi.isConnected(Pointer.fromAddress(address));
@@ -690,7 +779,9 @@ class WowneroWallet extends Wallet {
   }
 
   @override
-  Future<bool> isSynced() async {
+  Future<bool> isSynced() => _run(_isSynced);
+
+  Future<bool> _isSynced() async {
     // So `Wallet_synchronized` will return true even if doing a rescan.
     // As such, we'll just do an approximation and assume (probably wrongly so)
     // that current sync/scan height and daemon height calls will return sane
@@ -769,17 +860,25 @@ class WowneroWallet extends Wallet {
 
   @override
   Address getAddress({int accountIndex = 0, int addressIndex = 0}) {
-    final address = Address(
+    final wallet = _account(accountIndex);
+    RangeError.checkValueInInterval(
+      addressIndex,
+      0,
+      0xffffffff,
+      'addressIndex',
+    );
+    return Address(
       value: wow_ffi.getWalletAddress(
-        _getWalletPointer(),
+        wallet,
         accountIndex: accountIndex,
         addressIndex: addressIndex,
       ),
       account: accountIndex,
       index: addressIndex,
+      label: addressIndex < wow_ffi.addressCount(wallet, accountIndex)
+          ? wow_ffi.addressLabel(wallet, accountIndex, addressIndex)
+          : '',
     );
-
-    return address;
   }
 
   @override
@@ -801,7 +900,9 @@ class WowneroWallet extends Wallet {
 
   @override
   void startSyncing({Duration interval = const Duration(seconds: 10)}) {
-    // 10 seconds seems to be the default in monero core
+    _syncing = true;
+    if (_paused) return;
+    _refreshMayBeRunning = true;
     wow_ffi.setWalletAutoRefreshInterval(
       _getWalletPointer(),
       millis: interval.inMilliseconds,
@@ -812,6 +913,8 @@ class WowneroWallet extends Wallet {
 
   @override
   void stopSyncing() {
+    _syncing = false;
+    if (_paused) return;
     wow_ffi.pauseWalletRefresh(_getWalletPointer());
     wow_ffi.stopWallet(_getWalletPointer());
   }
@@ -828,7 +931,10 @@ class WowneroWallet extends Wallet {
 
   /// returns true on success
   @override
-  Future<bool> rescanBlockchain() async {
+  Future<bool> rescanBlockchain() => _exclusive(_rescanBlockchain);
+
+  Future<bool> _rescanBlockchain() async {
+    _clearDrafts();
     final address = _getWalletPointer().address;
     final result = await Isolate.run(() {
       return wow_ffi.rescanWalletBlockchain(Pointer.fromAddress(address));
@@ -839,7 +945,7 @@ class WowneroWallet extends Wallet {
   @override
   BigInt getBalance({int accountIndex = 0}) => BigInt.from(
         wow_ffi.getWalletBalance(
-          _getWalletPointer(),
+          _account(accountIndex),
           accountIndex: accountIndex,
         ),
       );
@@ -847,80 +953,93 @@ class WowneroWallet extends Wallet {
   @override
   BigInt getUnlockedBalance({int accountIndex = 0}) => BigInt.from(
         wow_ffi.getWalletUnlockedBalance(
-          _getWalletPointer(),
+          _account(accountIndex),
           accountIndex: accountIndex,
         ),
       );
 
-  // @override
-  // List<Account> getAccounts({bool includeSubaddresses = false}) {
-  //   final accountsCount =
-  //       wownero.Wallet_numSubaddressAccounts(_getWalletPointer());
-  //   final accountsPointer =
-  //       wownero.Wallet_subaddressAccount(_getWalletPointer());
-  //   final accountsSize = wownero.AddressBook_getAll_size(accountsPointer);
-  //
-  //   print("accountsSize: $accountsSize");
-  //   print("accountsCount: $accountsCount");
-  //
-  //   final List<Account> accounts = [];
-  //
-  //   for (int i = 0; i < accountsCount; i++) {
-  //     final primaryAddress = getAddress(accountIndex: i, addressIndex: 0);
-  //     final List<Address> subAddresses = [];
-  //
-  //     if (includeSubaddresses) {
-  //       final subaddressCount = wownero.Wallet_numSubaddresses(
-  //         _getWalletPointer(),
-  //         accountIndex: i,
-  //       );
-  //       for (int j = 0; j < subaddressCount; j++) {
-  //         final address = getAddress(accountIndex: i, addressIndex: j);
-  //         subAddresses.add(address);
-  //       }
-  //     }
-  //
-  //     final account = Account(
-  //       index: i,
-  //       primaryAddress: primaryAddress.value,
-  //       balance: BigInt.from(getBalance(accountIndex: i)),
-  //       unlockedBalance: BigInt.from(getUnlockedBalance(accountIndex: i)),
-  //       subaddresses: subAddresses,
-  //     );
-  //
-  //     accounts.add(account);
-  //   }
-  //
-  //   return accounts;
-  //
-  //   // throw UnimplementedError("TODO");
-  // }
-  //
-  // @override
-  // Account getAccount(int accountIdx, {bool includeSubaddresses = false}) {
-  //   throw UnimplementedError("TODO");
-  // }
-  //
-  // @override
-  // void createAccount({String? label}) {
-  //   wownero.Wallet_addSubaddressAccount(_getWalletPointer(),
-  //       label: label ?? "");
-  // }
-  //
-  // @override
-  // void setAccountLabel(int accountIdx, String label) {
-  //   throw UnimplementedError("TODO");
-  // }
-  //
-  // @override
-  // void setSubaddressLabel(int accountIdx, int addressIdx, String label) {
-  //   wownero.Wallet_setSubaddressLabel(
-  //     _getWalletPointer(),
-  //     accountIndex: accountIdx,
-  //     addressIndex: addressIdx,
-  //     label: label,
-  //   );
-  // }
+  Pointer<Void> _account(int index) {
+    final wallet = _getWalletPointer();
+    RangeError.checkValueInInterval(
+      index,
+      0,
+      wow_ffi.accountCount(wallet) - 1,
+      'accountIndex',
+    );
+    return wallet;
+  }
+
+  Account _readAccount(int index) {
+    final wallet = _account(index);
+    return Account(
+      index: index,
+      label: wow_ffi.addressLabel(wallet, index, 0),
+      primaryAddress: wow_ffi.getWalletAddress(wallet, accountIndex: index),
+      addressCount: wow_ffi.addressCount(wallet, index),
+      balance: getBalance(accountIndex: index),
+      unlockedBalance: getUnlockedBalance(accountIndex: index),
+    );
+  }
+
+  @override
+  Future<List<Account>> getAccounts() => _run(
+        () => List.generate(
+          wow_ffi.accountCount(_getWalletPointer()),
+          _readAccount,
+          growable: false,
+        ),
+      );
+
+  Future<T> _write<T>(T Function(Pointer<Void>) change) => _exclusive(() async {
+        final wallet = _getWalletPointer();
+        final value = change(wallet);
+        wow_ffi.checkWalletStatus(wallet);
+        await _store();
+        return value;
+      });
+
+  @override
+  Future<Account> createAccount({String label = ''}) => _write((wallet) {
+        final i = wow_ffi.accountCount(wallet);
+        wow_ffi.addAccount(wallet, label);
+        if (wow_ffi.accountCount(wallet) != i + 1) {
+          throw StateError('Account was not registered');
+        }
+        return _readAccount(i);
+      });
+
+  @override
+  Future<void> setAccountLabel(int accountIndex, String label) =>
+      setSubaddressLabel(accountIndex, 0, label);
+
+  @override
+  Future<Address> createSubaddress(int accountIndex, {String label = ''}) =>
+      _write((wallet) {
+        _account(accountIndex);
+        final i = wow_ffi.addressCount(wallet, accountIndex);
+        wow_ffi.addSubaddress(wallet, accountIndex, label);
+        if (wow_ffi.addressCount(wallet, accountIndex) != i + 1) {
+          throw StateError('Address was not registered');
+        }
+        return getAddress(accountIndex: accountIndex, addressIndex: i);
+      });
+
+  @override
+  Future<void> setSubaddressLabel(
+    int accountIndex,
+    int addressIndex,
+    String label,
+  ) =>
+      _write((wallet) {
+        _account(accountIndex);
+        RangeError.checkValueInInterval(
+          addressIndex,
+          0,
+          wow_ffi.addressCount(wallet, accountIndex) - 1,
+          'addressIndex',
+        );
+        wow_ffi.setAddressLabel(wallet, accountIndex, addressIndex, label);
+      });
 
   @override
   String getTxKey(String txid) {
@@ -928,73 +1047,101 @@ class WowneroWallet extends Wallet {
   }
 
   @override
-  Future<Transaction> getTx(String txid, {bool refresh = false}) async {
-    if (refresh) {
-      await refreshTransactions();
-    }
-
-    return _transactionFrom(
-      wow_ffi.getTransactionInfoPointerByTxid(
-        _transactionHistoryPointer!,
-        txid: txid,
-      ),
-    );
-  }
+  Future<Transaction> getTx(String txid, {bool refresh = false}) async =>
+      (await getTxs(txids: {txid}, refresh: refresh)).first;
 
   @override
   Future<List<Transaction>> getTxs({
     required Set<String> txids,
     bool refresh = false,
-  }) async {
-    if (txids.isEmpty) {
-      return [];
-    }
-
-    if (refresh) {
-      await refreshTransactions();
-    }
-
-    final List<Transaction> result = [];
-    for (final txid in txids) {
-      result.add(await getTx(txid, refresh: false));
-    }
-    return result;
-  }
+  }) =>
+      _readTransactions(refresh, Set.of(txids));
 
   @override
-  Future<List<Transaction>> getAllTxs({bool refresh = false}) async {
-    if (refresh) {
-      await refreshTransactions();
-    }
+  Future<List<Transaction>> getAllTxs({bool refresh = false}) =>
+      _readTransactions(refresh, null);
 
-    final size = transactionCount();
+  Future<List<Transaction>> _readTransactions(bool refresh, Set<String>? ids) =>
+      _run(() async {
+        if (refresh || _transactionHistoryPointer == null) {
+          await _refreshTransactions();
+        }
+        return _historyRows(
+          _getWalletPointer(),
+          refresh: false,
+          txids: ids,
+          decode: (row, _) => _transactionFrom(row),
+        );
+      });
 
-    return List.generate(
-      size,
-      (index) => _transactionFrom(
-        wow_ffi.getTransactionInfoPointer(
-          _transactionHistoryPointer!,
-          index: index,
+  @override
+  Future<List<String>> getAllTxids({bool refresh = false}) => _run(() async {
+        if (refresh || _transactionHistoryPointer == null) {
+          await _refreshTransactions();
+        }
+        return _historyRows(
+          _getWalletPointer(),
+          refresh: false,
+          decode: (_, hash) => hash,
+        );
+      });
+
+  @override
+  Future<(bool, BigInt, BigInt)> pollAccounts() => _run(_pollAccounts);
+
+  Future<(bool, BigInt, BigInt)> _pollAccounts() async {
+    final address = _getWalletPointer().address;
+    final (accounts, history, outputs) = await Isolate.run(() {
+      final walletPointer = Pointer<Void>.fromAddress(address);
+      final accounts = List.generate(
+        wow_ffi.accountCount(walletPointer),
+        (i) => (
+          wow_ffi.addressCount(walletPointer, i),
+          wow_ffi.getWalletBalance(walletPointer, accountIndex: i),
+          wow_ffi.getWalletUnlockedBalance(walletPointer, accountIndex: i),
         ),
+      );
+      final history = _historyRows<HistoryState>(
+        walletPointer,
+        refresh: true,
+        decode: (row, hash) => (
+          hash,
+          wow_ffi.getTransactionInfoAccount(row),
+          wow_ffi.getTransactionInfoAmount(row),
+          wow_ffi.getTransactionInfoIsSpend(row),
+          wow_ffi.getTransactionInfoBlockHeight(row),
+          wow_ffi.isPoolPending(row),
+          wow_ffi.isFailed(row),
+        ),
+      );
+      final coins = wow_ffi.getCoinsPointer(walletPointer);
+      wow_ffi.refreshCoins(coins);
+      final outputs = List.generate(wow_ffi.getCoinsCount(coins), (index) {
+        final row = wow_ffi.getCoinInfoPointer(coins, index);
+        if (row == nullptr) throw StateError('Missing output row');
+        return (
+          wow_ffi.getHashForCoinsInfo(row),
+          wow_ffi.getInternalOutputIndexForCoinsInfo(row),
+          wow_ffi.coinAccount(row),
+          wow_ffi.coinAddressIndex(row),
+          wow_ffi.getSpentHeightForCoinsInfo(row),
+          wow_ffi.isSpentCoinsInfo(row),
+          wow_ffi.isUnlockedCoinsInfo(row),
+          wow_ffi.isFrozenCoinsInfo(row),
+        );
+      });
+
+      return (accounts, history, outputs);
+    });
+    return (
+      _poll.changed(accounts, history, outputs),
+      accounts.fold<BigInt>(
+        BigInt.zero,
+        (sum, a) => sum + BigInt.from(a.$2),
       ),
-    );
-  }
-
-  @override
-  Future<List<String>> getAllTxids({bool refresh = false}) async {
-    if (refresh) {
-      await refreshTransactions();
-    }
-
-    final size = transactionCount();
-
-    return List.generate(
-      size,
-      (index) => wow_ffi.getTransactionInfoHash(
-        wow_ffi.getTransactionInfoPointer(
-          _transactionHistoryPointer!,
-          index: index,
-        ),
+      accounts.fold<BigInt>(
+        BigInt.zero,
+        (sum, a) => sum + BigInt.from(a.$3),
       ),
     );
   }
@@ -1003,10 +1150,16 @@ class WowneroWallet extends Wallet {
   Future<List<Output>> getOutputs({
     bool includeSpent = false,
     bool refresh = false,
+  }) =>
+      _run(() => _outputs(includeSpent: includeSpent, refresh: refresh));
+
+  Future<List<Output>> _outputs({
+    bool includeSpent = false,
+    bool refresh = false,
   }) async {
     try {
-      if (refresh) {
-        await refreshOutputs();
+      if (refresh || _coinsPointer == null) {
+        await _refreshOutputs();
       }
       final count = wow_ffi.getCoinsCount(_coinsPointer!);
 
@@ -1024,6 +1177,8 @@ class WowneroWallet extends Wallet {
 
           if (includeSpent || !spent) {
             final utxo = Output(
+              accountIndex: wow_ffi.coinAccount(coinInfoPointer),
+              addressIndex: wow_ffi.coinAddressIndex(coinInfoPointer),
               address: wow_ffi.getAddressForCoinsInfo(coinInfoPointer),
               hash: hash,
               keyImage: wow_ffi.getKeyImageForCoinsInfo(coinInfoPointer),
@@ -1058,6 +1213,12 @@ class WowneroWallet extends Wallet {
   Future<bool> exportKeyImages({
     required String filename,
     bool all = false,
+  }) =>
+      _run(() => _exportKeyImages(filename: filename, all: all));
+
+  Future<bool> _exportKeyImages({
+    required String filename,
+    bool all = false,
   }) async {
     final pointerAddress = _getWalletPointer().address;
     return await Isolate.run(() {
@@ -1070,7 +1231,11 @@ class WowneroWallet extends Wallet {
   }
 
   @override
-  Future<bool> importKeyImages({required String filename}) async {
+  Future<bool> importKeyImages({required String filename}) =>
+      _exclusive(() => _importKeyImages(filename: filename));
+
+  Future<bool> _importKeyImages({required String filename}) async {
+    _clearDrafts();
     final pointerAddress = _getWalletPointer().address;
     return await Isolate.run(() {
       return wow_ffi.importWalletKeyImages(
@@ -1081,48 +1246,52 @@ class WowneroWallet extends Wallet {
   }
 
   @override
-  Future<void> freezeOutput(String keyImage) async {
-    if (keyImage.isEmpty) {
-      throw Exception("Attempted freeze of empty keyImage.");
-    }
+  Future<void> freezeOutput(String keyImage) => _exclusive(() async {
+        if (keyImage.isEmpty) {
+          throw Exception("Attempted freeze of empty keyImage.");
+        }
 
-    final count = wow_ffi.getAllCoinsSize(_coinsPointer!);
-    for (int i = 0; i < count; i++) {
-      if (keyImage ==
-          wow_ffi.getKeyImageForCoinsInfo(
-            wow_ffi.getCoinInfoPointer(_coinsPointer!, i),
-          )) {
-        wow_ffi.freezeCoin(_coinsPointer!, index: i);
-        return;
-      }
-    }
+        await _refreshOutputs();
+        final count = wow_ffi.getAllCoinsSize(_coinsPointer!);
+        for (int i = 0; i < count; i++) {
+          if (keyImage ==
+              wow_ffi.getKeyImageForCoinsInfo(
+                wow_ffi.getCoinInfoPointer(_coinsPointer!, i),
+              )) {
+            _clearDrafts();
+            wow_ffi.freezeCoin(_coinsPointer!, index: i);
+            return;
+          }
+        }
 
-    throw Exception(
-      "Can't freeze utxo for the gen keyImage if it cannot be found. *points at temple*",
-    );
-  }
+        throw Exception(
+          "Can't freeze utxo for the gen keyImage if it cannot be found. *points at temple*",
+        );
+      });
 
   @override
-  Future<void> thawOutput(String keyImage) async {
-    if (keyImage.isEmpty) {
-      throw Exception("Attempted thaw of empty keyImage.");
-    }
+  Future<void> thawOutput(String keyImage) => _exclusive(() async {
+        if (keyImage.isEmpty) {
+          throw Exception("Attempted thaw of empty keyImage.");
+        }
 
-    final count = wow_ffi.getAllCoinsSize(_coinsPointer!);
-    for (int i = 0; i < count; i++) {
-      if (keyImage ==
-          wow_ffi.getKeyImageForCoinsInfo(
-            wow_ffi.getCoinInfoPointer(_coinsPointer!, i),
-          )) {
-        wow_ffi.thawCoin(_coinsPointer!, index: i);
-        return;
-      }
-    }
+        await _refreshOutputs();
+        final count = wow_ffi.getAllCoinsSize(_coinsPointer!);
+        for (int i = 0; i < count; i++) {
+          if (keyImage ==
+              wow_ffi.getKeyImageForCoinsInfo(
+                wow_ffi.getCoinInfoPointer(_coinsPointer!, i),
+              )) {
+            _clearDrafts();
+            wow_ffi.thawCoin(_coinsPointer!, index: i);
+            return;
+          }
+        }
 
-    throw Exception(
-      "Can't thaw utxo for the gen keyImage if it cannot be found. *points at temple*",
-    );
-  }
+        throw Exception(
+          "Can't thaw utxo for the gen keyImage if it cannot be found. *points at temple*",
+        );
+      });
 
   @override
   Future<PendingTransaction> createTx({
@@ -1132,52 +1301,15 @@ class WowneroWallet extends Wallet {
     List<Output>? preferredInputs,
     String paymentId = "",
     bool sweep = false,
-  }) async {
-    final List<String>? processedInputs;
-    if (preferredInputs != null) {
-      processedInputs = await checkAndProcessInputs(
-        inputs: preferredInputs,
-        sendAmount: output.amount,
-        sweep: sweep,
+  }) =>
+      _prepare(
+        [output],
+        priority,
+        accountIndex,
+        paymentId,
+        preferredInputs == null ? null : List.unmodifiable(preferredInputs),
+        sweep,
       );
-    } else {
-      processedInputs = null;
-    }
-    final inputsToUse = preferredInputs ?? <Output>[];
-
-    try {
-      final walletPointerAddress = _getWalletPointer().address;
-      final pendingTxPointer = Pointer<Void>.fromAddress(
-        await Isolate.run(() {
-          final tx = wow_ffi.createTransaction(
-            Pointer.fromAddress(walletPointerAddress),
-            address: output.address,
-            paymentId: paymentId,
-            amount: sweep ? 0 : output.amount.toInt(),
-            pendingTransactionPriority: priority.value,
-            subaddressAccount: accountIndex,
-            preferredInputs: inputsToUse.map((e) => e.keyImage).toList(),
-          );
-          return tx.address;
-        }),
-      );
-
-      wow_ffi.checkPendingTransactionStatus(pendingTxPointer);
-
-      return PendingTransaction(
-        amount:
-            BigInt.from(wow_ffi.getPendingTransactionAmount(pendingTxPointer)),
-        fee: BigInt.from(wow_ffi.getPendingTransactionFee(pendingTxPointer)),
-        txid: wow_ffi.getPendingTransactionTxid(pendingTxPointer),
-        hex: wow_ffi.getPendingTransactionHex(pendingTxPointer),
-        pointerAddress: pendingTxPointer.address,
-      );
-    } finally {
-      if (processedInputs != null) {
-        await postProcessInputs(keyImages: processedInputs);
-      }
-    }
-  }
 
   @override
   Future<PendingTransaction> createTxMultiDest({
@@ -1187,81 +1319,190 @@ class WowneroWallet extends Wallet {
     String paymentId = "",
     List<Output>? preferredInputs,
     bool sweep = false,
-  }) async {
-    final List<String>? processedInputs;
-    if (preferredInputs != null) {
-      processedInputs = await checkAndProcessInputs(
-        inputs: preferredInputs,
-        sendAmount: outputs.map((e) => e.amount).fold(
-              BigInt.zero,
-              (p, e) => p + e,
-            ),
-        sweep: sweep,
+  }) =>
+      _prepare(
+        List.unmodifiable(outputs),
+        priority,
+        accountIndex,
+        paymentId,
+        preferredInputs == null ? null : List.unmodifiable(preferredInputs),
+        sweep,
       );
-    } else {
-      processedInputs = null;
+
+  Future<PendingTransaction> _prepare(
+    List<Recipient> outputs,
+    TransactionPriority priority,
+    int account,
+    String paymentId,
+    List<Output>? selected,
+    bool sweep,
+  ) =>
+      _exclusive(
+        () => _makeDraft(
+          outputs,
+          priority,
+          account,
+          paymentId,
+          selected,
+          sweep,
+        ),
+        payment: true,
+      );
+
+  Future<PendingTransaction> _makeDraft(
+    List<Recipient> outputs,
+    TransactionPriority priority,
+    int account,
+    String paymentId,
+    List<Output>? selected,
+    bool sweep,
+  ) async {
+    final wallet = _account(account);
+    if (isViewOnly()) throw StateError('View-only wallets cannot spend');
+    if (outputs.isEmpty || (sweep && outputs.length != 1)) {
+      throw ArgumentError('Invalid recipient count');
     }
-    final inputsToUse = preferredInputs ?? <Output>[];
+    if (outputs.any(
+      (r) =>
+          r.address.isEmpty ||
+          r.address.contains('\x00') ||
+          r.address.contains(';') ||
+          r.amount.isNegative ||
+          !r.amount.isValidInt ||
+          (!sweep && r.amount == BigInt.zero),
+    )) {
+      throw ArgumentError('Invalid destination or amount');
+    }
+    final total = outputs.fold<BigInt>(BigInt.zero, (sum, e) => sum + e.amount);
+    if (!total.isValidInt) throw ArgumentError('Amount out of range');
+    final inputs = selected != null || sweep
+        ? selectInputs(
+            accountIndex: account,
+            selected: selected,
+            live: await _outputs(refresh: true),
+            sendAmount: total,
+            sweep: sweep,
+          )
+        : const <String>[];
+    if (!sweep && total >= getUnlockedBalance(accountIndex: account)) {
+      throw StateError('Source account cannot cover the amount and fee');
+    }
+    final address = wallet.address;
+    final pointer = Pointer<Void>.fromAddress(
+      await Isolate.run(() {
+        final w = Pointer<Void>.fromAddress(address);
 
+        if (outputs.length == 1) {
+          return wow_ffi
+              .createTransaction(
+                w,
+                address: outputs.single.address,
+                paymentId: paymentId,
+                amount: sweep ? 0 : total.toInt(),
+                pendingTransactionPriority: priority.value,
+                subaddressAccount: account,
+                preferredInputs: inputs,
+              )
+              .address;
+        }
+        return wow_ffi
+            .createTransactionMultiDest(
+              w,
+              addresses: outputs.map((r) => r.address).toList(),
+              paymentId: paymentId,
+              amounts: outputs.map((r) => r.amount.toInt()).toList(),
+              isSweepAll: false,
+              pendingTransactionPriority: priority.value,
+              subaddressAccount: account,
+              preferredInputs: inputs,
+            )
+            .address;
+      }),
+    );
+    if (pointer == nullptr) throw StateError('No pending transaction');
     try {
-      final walletPointerAddress = _getWalletPointer().address;
-      final pendingTxPointer = Pointer<Void>.fromAddress(
-        await Isolate.run(() {
-          final tx = wow_ffi.createTransactionMultiDest(
-            Pointer.fromAddress(walletPointerAddress),
-            paymentId: paymentId,
-            addresses: outputs.map((e) => e.address).toList(),
-            isSweepAll: sweep,
-            amounts: outputs.map((e) => e.amount.toInt()).toList(),
-            pendingTransactionPriority: priority.value,
-            subaddressAccount: accountIndex,
-            preferredInputs: inputsToUse.map((e) => e.keyImage).toList(),
-          );
-          return tx.address;
-        }),
+      wow_ffi.checkPendingTransactionStatus(pointer);
+      final count = wow_ffi.pendingCount(pointer);
+      verifyPendingAccounts(
+        account,
+        count,
+        wow_ffi.pendingAccounts(pointer),
       );
-
-      wow_ffi.checkPendingTransactionStatus(pendingTxPointer);
-
-      return PendingTransaction(
-        amount:
-            BigInt.from(wow_ffi.getPendingTransactionAmount(pendingTxPointer)),
-        fee: BigInt.from(wow_ffi.getPendingTransactionFee(pendingTxPointer)),
-        txid: wow_ffi.getPendingTransactionTxid(
-          pendingTxPointer,
-        ),
-        hex: wow_ffi.getPendingTransactionHex(
-          pendingTxPointer,
-        ),
-        pointerAddress: pendingTxPointer.address,
+      final pending = PendingTransaction(
+        accountIndex: account,
+        amount: BigInt.from(wow_ffi.getPendingTransactionAmount(pointer)),
+        fee: BigInt.from(wow_ffi.getPendingTransactionFee(pointer)),
+        txid: wow_ffi.getPendingTransactionTxid(pointer, separator: ';'),
+        hex: wow_ffi.getPendingTransactionHex(pointer, separator: ';'),
+        pointerAddress: pointer.address,
       );
-    } finally {
-      if (processedInputs != null) {
-        await postProcessInputs(keyImages: processedInputs);
+      if (pending.txids.length != count ||
+          pending.hexes.length != count ||
+          pending.txids.any((e) => e.isEmpty) ||
+          pending.hexes.any((e) => e.isEmpty)) {
+        throw StateError('Missing split payment details');
       }
+      _drafts.add(pending);
+      return pending;
+    } catch (_) {
+      wow_ffi.disposeTransaction(wallet, pointer);
+      rethrow;
     }
   }
 
-  @override
-  Future<void> commitTx(PendingTransaction tx) async {
-    // TODO: check if the return value should be used in any way or if it is ok to rely on the status check below?
-    final _ = await Isolate.run(() {
-      return wow_ffi.commitPendingTransaction(
-        Pointer<Void>.fromAddress(
-          tx.pointerAddress,
-        ),
+  void _clearDrafts() {
+    for (final tx in _drafts) {
+      wow_ffi.disposeTransaction(
+        _getWalletPointer(),
+        Pointer.fromAddress(tx.pointerAddress),
       );
-    });
+    }
+    _drafts.clear();
+  }
 
-    wow_ffi.checkPendingTransactionStatus(
-      Pointer<Void>.fromAddress(
-        tx.pointerAddress,
-      ),
-    );
+  @override
+  Future<void> discardTx(PendingTransaction tx) => _run(() {
+        if (_drafts.remove(tx)) {
+          wow_ffi.disposeTransaction(
+            _getWalletPointer(),
+            Pointer.fromAddress(tx.pointerAddress),
+          );
+        }
+      });
+
+  @override
+  Future<void> commitTx(PendingTransaction tx) =>
+      _exclusive(() => _commitTx(tx), payment: true);
+
+  Future<void> _commitTx(PendingTransaction tx) async {
+    if (!_drafts.remove(tx)) throw StateError('Unknown or expired draft');
+    final pointer = Pointer<Void>.fromAddress(tx.pointerAddress);
+    try {
+      _account(tx.accountIndex);
+      verifyPendingAccounts(
+        tx.accountIndex,
+        wow_ffi.pendingCount(pointer),
+        wow_ffi.pendingAccounts(pointer),
+      );
+      final address = tx.pointerAddress;
+      final sent = await Isolate.run(
+        () => wow_ffi.commitPendingTransaction(Pointer.fromAddress(address)),
+      );
+      wow_ffi.checkPendingTransactionStatus(pointer);
+      if (!sent) throw StateError('Payment was not committed');
+    } finally {
+      wow_ffi.disposeTransaction(_getWalletPointer(), pointer);
+    }
   }
 
   @override
   Future<String> signMessage(
+    String message,
+    String address,
+  ) =>
+      _run(() => _signMessage(message, address));
+
+  Future<String> _signMessage(
     String message,
     String address,
   ) async {
@@ -1277,6 +1518,13 @@ class WowneroWallet extends Wallet {
 
   @override
   Future<bool> verifyMessage(
+    String message,
+    String address,
+    String signature,
+  ) =>
+      _run(() => _verifyMessage(message, address, signature));
+
+  Future<bool> _verifyMessage(
     String message,
     String address,
     String signature,
@@ -1328,33 +1576,68 @@ class WowneroWallet extends Wallet {
   }
 
   @override
-  Future<void> save() async {
-    final pointerAddress = _getWalletPointer().address;
-    await Isolate.run(() {
-      wow_ffi.storeWallet(Pointer.fromAddress(pointerAddress), path: "");
-    });
+  Future<void> save() => _run(_store);
+
+  Future<void> _store() async {
+    final address = _getWalletPointer().address;
+    final saved = await Isolate.run(
+      () => wow_ffi.storeWallet(Pointer.fromAddress(address), path: ''),
+    );
+    if (!saved) throw StateError('Unable to save wallet');
   }
 
-  // TODO probably get rid of this. Not a good API/Design
-  bool isClosing = false;
+  bool get isClosing => _closing != null;
+  Future<void>? _closing;
+
   @override
-  Future<void> close({bool save = false}) async {
-    if (isClosed() || isClosing) return;
-    isClosing = true;
-    stopSyncing();
+  Future<void> close({bool save = false}) {
+    if (isClosed()) return Future.value();
+    return _closing ??= _close(save).whenComplete(() => _closing = null);
+  }
+
+  Future<void> _close(bool save) async {
     stopListeners();
-
-    if (save) {
-      await this.save();
+    stopAutoSaving();
+    await _tail;
+    stopSyncing();
+    _clearDrafts();
+    if (save) await _store();
+    if (!wow_wm_ffi.closeWallet(
+      _walletManagerPointer,
+      _getWalletPointer(),
+      false,
+    )) {
+      throw StateError('Failed to close wallet');
     }
-
-    wow_wm_ffi.closeWallet(_walletManagerPointer, _getWalletPointer(), save);
     _walletPointer = null;
-    isClosing = false;
+    _coinsPointer = _transactionHistoryPointer = null;
   }
 
   @override
   bool isClosed() {
     return _walletPointer == null;
   }
+}
+
+List<T> _historyRows<T>(
+  Pointer<Void> wallet, {
+  required bool refresh,
+  required T Function(Pointer<Void>, String) decode,
+  Set<String>? txids,
+}) {
+  final history = wow_ffi.getTransactionHistoryPointer(wallet);
+  if (refresh) wow_ffi.refreshTransactionHistory(history);
+  return readHistoryRows(
+    count: wow_ffi.getTransactionHistoryCount(history),
+    read: (index) {
+      final row = wow_ffi.getTransactionInfoPointer(history, index: index);
+      if (row == nullptr) {
+        throw StateError('History row is no longer available');
+      }
+      return row;
+    },
+    hash: wow_ffi.getTransactionInfoHash,
+    decode: decode,
+    txids: txids,
+  );
 }
